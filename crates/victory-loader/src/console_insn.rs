@@ -174,6 +174,25 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 /// protection for the page's own.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Where we replaced a console-only instruction in the title's code (NOPs, a wait that waits for
+/// nothing, a jump to a clzero stub). Two threads can fault on the same instruction at once: the
+/// first replaces it, and the second, whose fault was raised by the old bytes, finds the new ones
+/// there when its exception is dispatched. Those do not decode as console-only, and the second
+/// fault was left unhandled: the title ended with 0xc000001d at a `jmp` of ours (VIctory-NVIDIA,
+/// insertq at gta6.exe+0x5084782, 2026-11-30). A fault at one of these places is run again.
+static REWRITTEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn note_rewritten(at: usize) {
+    let mut places = REWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !places.contains(&at) {
+        places.push(at);
+    }
+}
+
+fn rewritten(at: usize) -> bool {
+    REWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
+}
+
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
 /// cannot be written).
@@ -217,6 +236,9 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         };
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        if done {
+            note_rewritten(at);
+        }
         done
     }
 }
@@ -378,7 +400,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Replaced by another thread since this fault was raised: run what is there now.
+        return if rewritten(rip) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -404,6 +429,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
                     std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
                     VirtualProtect(rip as *const _, len, old, &mut old);
+                    note_rewritten(rip);
                 }
             }
         }

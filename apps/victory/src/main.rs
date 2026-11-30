@@ -146,6 +146,18 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Every shader of the title translated (`shaders`), then the pipelines earlier runs used
+    /// made for the driver's cache (`warm --used`): before a run, so it does not stop to make
+    /// them (SixLauncher's Preparar shaders). Goes on where it was stopped.
+    #[cfg(windows)]
+    Preload {
+        /// The title's folder (default: the configured game folder).
+        paths: Vec<PathBuf>,
+        /// Threads and processes for each step (default: `VICTORY_PRELOAD_JOBS`, else each
+        /// step's own).
+        #[arg(long, value_parser = parse_jobs)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -243,6 +255,17 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::Preload { paths, jobs } => {
+            let jobs = jobs.or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok()).filter(|&n| n > 0);
+            if let Some(n) = jobs {
+                println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
+            }
+            println!("Preloading shaders: every shader of the title is translated, then the pipelines earlier");
+            println!("runs used are made, so the game does not stop to make them while you play.");
+            translate::precompile(paths, jobs, None)?;
+            warm::run(jobs, None, false, true, None)
+        }
         Command::Run {
             exe,
             unimplemented,

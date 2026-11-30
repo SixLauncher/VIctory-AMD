@@ -111,6 +111,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let ex_style = ex_style_for(ex_style, parent.is_null());
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -137,6 +138,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let ex_style = ex_style_for(ex_style, parent.is_null());
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -245,6 +247,29 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// `VICTORY_WINDOW_MODE=maximized`: the title window is maximized over the work area (the
+/// taskbar and panels stay visible) the first time it is shown (SixLauncher's Janela do jogo).
+fn start_maximized() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_MODE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "maximized" | "maximised"))
+    })
+}
+
+/// `VICTORY_WINDOW_TOPMOST=1`: the title's window may stay above every other window if it asks
+/// for it (WS_EX_TOPMOST). Off by default: a console title's always-on-top request is dropped,
+/// so other programs can come in front of it.
+fn topmost_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TOPMOST").is_some_and(|v| v == "1"))
+}
+
+/// The extended style a window is made with: a top-level window's WS_EX_TOPMOST only when
+/// [`topmost_allowed`]. Pure but for that switch.
+fn ex_style_for(ex_style: u32, top_level: bool) -> u32 {
+    if top_level && !topmost_allowed() { ex_style & !wm::WS_EX_TOPMOST } else { ex_style }
+}
+
 /// `VICTORY_WINDOW_MODE=borderless` (or `fullscreen`): the title window covers
 /// its monitor without a frame from the start. Unset or `windowed`: a normal
 /// window. Alt+Enter and F11 switch between the two at any time (exclusive
@@ -318,6 +343,16 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    // Maximized mode: the first time the title shows its window.
+    if message == wm::WM_SHOWWINDOW && wparam != 0 && start_maximized() {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        // SAFETY: a plain query of a live window of this thread.
+        if unsafe { wm::GetParent(hwnd) }.is_null() && !DONE.swap(true, Ordering::Relaxed) {
+            // SAFETY: as above; maximizing sends WM_SIZE, not WM_SHOWWINDOW again.
+            unsafe { wm::ShowWindow(hwnd, wm::SW_MAXIMIZE) };
+            tracing::info!("window: maximized (VICTORY_WINDOW_MODE=maximized)");
+        }
     }
     // Alt+Enter (a system key: Alt held, bit 29) and F11, first press only.
     const VK_RETURN: usize = 0x0D;
@@ -559,6 +594,13 @@ mod tests {
         let r: Routine = recording_routine;
         constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
         assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn a_title_does_not_stay_on_top_unless_allowed() {
+        let ex = wm::WS_EX_TOPMOST | wm::WS_EX_APPWINDOW;
+        assert_eq!(ex_style_for(ex, true), wm::WS_EX_APPWINDOW, "dropped by default");
+        assert_eq!(ex_style_for(ex, false), ex, "a child window is left alone");
     }
 
     #[test]
